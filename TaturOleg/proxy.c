@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -160,8 +161,7 @@ static void release_worker_slot(void) {
 }
 
 static void *worker(void *argument) {
-    int client = *(int *)argument;
-    free(argument);
+    int client = (int)(intptr_t)argument;
     if (set_timeouts(client) == 0) {
         Input input = {.fd = client};
         serve_request(&input);
@@ -214,19 +214,11 @@ static void start_worker(int client, const pthread_attr_t *attributes) {
         close(client);
         return;
     }
-    int *argument = malloc(sizeof(*argument));
-    if (argument == NULL) {
-        close(client);
-        release_worker_slot();
-        return;
-    }
-    *argument = client;
     pthread_t thread;
-    int error = pthread_create(&thread, attributes, worker, argument);
+    int error = pthread_create(&thread, attributes, worker, (void *)(intptr_t)client);
     if (error != 0) {
         fprintf(stderr, "pthread_create: %s\n", strerror(error));
         close(client);
-        free(argument);
         release_worker_slot();
     }
 }
