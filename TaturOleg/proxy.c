@@ -1,11 +1,11 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "http.h"
+#include "net.h"
 #include "target.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
-#include <netdb.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -15,7 +15,7 @@
 #include <strings.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
-#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BAD_REQUEST "400 Bad Request"
@@ -23,7 +23,7 @@
 #define BAD_GATEWAY "502 Bad Gateway"
 #define SERVICE_UNAVAILABLE "503 Service Unavailable"
 
-enum { DEFAULT_LISTEN_PORT = 80, SOCKET_TIMEOUT = 30, MAX_ACTIVE_THREADS = 500 };
+enum { DEFAULT_LISTEN_PORT = 80, MAX_ACTIVE_THREADS = 500, SHUTDOWN_TIMEOUT = 30 };
 
 enum {
     HTTP_FINAL_STATUS_MIN = 200,
@@ -36,35 +36,6 @@ static char proxy_via[HOST_NAME_MAX + sizeof(":65535")];
 static unsigned int active_threads;
 static pthread_mutex_t workers_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t workers_done = PTHREAD_COND_INITIALIZER;
-
-static int set_timeouts(int fd) {
-    const struct timeval timeout = {.tv_sec = SOCKET_TIMEOUT};
-    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
-        return -1;
-    return setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-}
-
-//Opening a socket with one of the addresses returned by getaddrinfo for the host
-static int connect_origin(const Target *target) {
-    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM,
-                             .ai_flags = AI_NUMERICSERV};
-    struct addrinfo *addresses;
-    if (getaddrinfo(target->host, target->port, &hints, &addresses) != 0)
-        return -1;
-
-    int fd = -1;
-    for (const struct addrinfo *address = addresses; address; address = address->ai_next) {
-        fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
-        if (fd < 0)
-            continue;
-        if (set_timeouts(fd) == 0 && connect(fd, address->ai_addr, address->ai_addrlen) == 0)
-            break;
-        close(fd);
-        fd = -1;
-    }
-    freeaddrinfo(addresses);
-    return fd;
-}
 
 static const char *parse_request(Head *head, Target *target) {
     const char *uri;
@@ -122,8 +93,13 @@ static void relay_response(int upstream, int client, bool head_request) {
     }
     if (send_head(client, response.buffer, &response, NULL, proxy_via, status != HTTP_NO_CONTENT) != 0)
         return;
-    if (has_body)
-        relay_body(&input, client, response.has_length, response.length);
+    if (has_body) {
+        enum relay_result body = relay_body(&input, client, response.has_length, response.length);
+        if (body == RELAY_READ_ERROR)
+            perror("read response body from server");
+        else if (body == RELAY_WRITE_ERROR)
+            perror("send response body to client");
+    }
 }
 
 //read the client’s request, determine the type and path of the request, 
@@ -163,7 +139,7 @@ static void serve_request(Input *input) {
     if (send_head(upstream, line, &request, target.authority, proxy_via, true) != 0) {
         send_error(client, BAD_GATEWAY);
     } else {
-        enum relay_result body = relay_body(input, upstream, true, request.length);
+        enum relay_result body = upload_body(input, upstream, request.length);
         if (body == RELAY_OK)
             relay_response(upstream, client, strcmp(request.method, "HEAD") == 0);
         else if (body == RELAY_WRITE_ERROR)
@@ -195,19 +171,6 @@ static void *worker(void *argument) {
     return NULL;
 }
 
-static int open_listener(const struct sockaddr_in *address) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
-    if (fd < 0)
-        return -1;
-    if (bind(fd, (const struct sockaddr *)address, sizeof(*address)) == 0 &&
-        listen(fd, SOMAXCONN) == 0)
-        return fd;
-    int error = errno;
-    close(fd);
-    errno = error;
-    return -1;
-}
-
 static int open_signal_fd(void) {
     sigset_t signals;
     sigemptyset(&signals);
@@ -225,49 +188,50 @@ static int open_signal_fd(void) {
     return fd;
 }
 
-int main(int argc, char **argv) {
-    unsigned int port = argc > 1 ? parse_port(argv[1]) : DEFAULT_LISTEN_PORT;
-    const char *bind_ip = argc > 2 ? argv[2] : "127.0.0.1";
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port)};
-    if (argc > 3 || port == 0 || inet_pton(AF_INET, bind_ip, &address.sin_addr) != 1) {
-        fprintf(stderr, "Usage: %s [port [listen_ipv4]]\n", argv[0]);
-        return EXIT_FAILURE;
-    }
-
-    int listener = open_listener(&address);
-    if (listener < 0) {
-        perror("listen socket");
-        return EXIT_FAILURE;
-    }
-    pthread_attr_t attributes;
-    int error = pthread_attr_init(&attributes);
+static int init_worker_attributes(pthread_attr_t *attributes) {
+    int error = pthread_attr_init(attributes);
     if (error != 0) {
         fprintf(stderr, "pthread_attr_init: %s\n", strerror(error));
-        close(listener);
-        return EXIT_FAILURE;
+        return -1;
     }
-    error = pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    error = pthread_attr_setdetachstate(attributes, PTHREAD_CREATE_DETACHED);
     if (error != 0) {
         fprintf(stderr, "pthread_attr_setdetachstate: %s\n", strerror(error));
-        pthread_attr_destroy(&attributes);
-        close(listener);
-        return EXIT_FAILURE;
+        pthread_attr_destroy(attributes);
+        return -1;
     }
-    int signal_fd = open_signal_fd();
-    if (signal_fd < 0) {
-        pthread_attr_destroy(&attributes);
-        close(listener);
-        return EXIT_FAILURE;
-    }
+    return 0;
+}
 
-    char hostname[HOST_NAME_MAX + 1];
-    const char *name = gethostname(hostname, sizeof(hostname)) == 0 && hostname[0] != '\0'
-                       ? hostname : "nsu-proxy";
-    snprintf(proxy_via, sizeof(proxy_via), "%s:%u", name, port);
-    printf("HTTP proxy listening on %s:%u\n", bind_ip, port);
-    fflush(stdout);
-    
-    int status = EXIT_FAILURE;
+static void start_worker(int client, const pthread_attr_t *attributes) {
+    pthread_mutex_lock(&workers_lock);
+    bool have_slot = active_threads < MAX_ACTIVE_THREADS;
+    if (have_slot)
+        ++active_threads;
+    pthread_mutex_unlock(&workers_lock);
+    if (!have_slot) {
+        send_error(client, SERVICE_UNAVAILABLE);
+        close(client);
+        return;
+    }
+    int *argument = malloc(sizeof(*argument));
+    if (argument == NULL) {
+        close(client);
+        release_worker_slot();
+        return;
+    }
+    *argument = client;
+    pthread_t thread;
+    int error = pthread_create(&thread, attributes, worker, argument);
+    if (error != 0) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        close(client);
+        free(argument);
+        release_worker_slot();
+    }
+}
+
+static int accept_clients(int listener, int signal_fd, const pthread_attr_t *attributes) {
     struct pollfd events[] = {
         {.fd = signal_fd, .events = POLLIN},
         {.fd = listener, .events = POLLIN}
@@ -277,15 +241,13 @@ int main(int argc, char **argv) {
             if (errno == EINTR)
                 continue;
             perror("poll");
-            break;
+            return EXIT_FAILURE;
         }
-        if (events[0].revents & POLLIN) {
-            status = EXIT_SUCCESS;
-            break;
-        }
+        if (events[0].revents & POLLIN)
+            return EXIT_SUCCESS;
         if ((events[0].revents | events[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) {
             fprintf(stderr, "Error waiting for a connection or shutdown signal\n");
-            break;
+            return EXIT_FAILURE;
         }
         if (!(events[1].revents & POLLIN))
             continue;
@@ -299,45 +261,78 @@ int main(int argc, char **argv) {
             perror("accept");
             if (accept_error == EMFILE || accept_error == ENFILE) {
                 //wait for a descriptor to become available, or for a shutdown signal
-                poll(events, 1, 1000);
+                if (poll(events, 1, 1000) < 0 && errno != EINTR) {
+                    perror("poll during accept retry");
+                    return EXIT_FAILURE;
+                }
                 continue;
             }
-            break;
+            return EXIT_FAILURE;
         }
-        pthread_mutex_lock(&workers_lock);
-        bool have_slot = active_threads < MAX_ACTIVE_THREADS;
-        if (have_slot)
-            ++active_threads;
-        pthread_mutex_unlock(&workers_lock);
-        if (!have_slot) {
-            send_error(client, SERVICE_UNAVAILABLE);
-            close(client);
-            continue;
-        }
-        int *argument = malloc(sizeof(*argument));
-        if (argument == NULL) {
-            close(client);
-            release_worker_slot();
-            continue;
-        }
-        *argument = client;
-        pthread_t thread;
-        error = pthread_create(&thread, &attributes, worker, argument);
-        if (error != 0) {
-            fprintf(stderr, "pthread_create: %s\n", strerror(error));
-            close(client);
-            free(argument);
-            release_worker_slot();
-        }
+        start_worker(client, attributes);
+    }
+}
+
+static int wait_for_workers(void) {
+    struct timespec deadline;
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
+        perror("clock_gettime");
+        return -1;
+    }
+    deadline.tv_sec += SHUTDOWN_TIMEOUT;
+
+    pthread_mutex_lock(&workers_lock);
+    int error = 0;
+    while (active_threads != 0 && error == 0)
+        error = pthread_cond_clockwait(&workers_done, &workers_lock, CLOCK_MONOTONIC, &deadline);
+    unsigned int remaining = active_threads;
+    pthread_mutex_unlock(&workers_lock);
+    if (remaining == 0 && (error == 0 || error == ETIMEDOUT))
+        return 0;
+    if (error == ETIMEDOUT)
+        fprintf(stderr, "Shutdown timed out with %u active workers\n", remaining);
+    else
+        fprintf(stderr, "pthread_cond_clockwait: %s\n", strerror(error));
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    unsigned int port = argc > 1 ? parse_port(argv[1]) : DEFAULT_LISTEN_PORT;
+    const char *bind_ip = argc > 2 ? argv[2] : "127.0.0.1";
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons(port)};
+    if (argc > 3 || port == 0 || inet_pton(AF_INET, bind_ip, &address.sin_addr) != 1) {
+        fprintf(stderr, "Usage: %s [port [listen_ipv4]]\n", argv[0]);
+        return EXIT_FAILURE;
     }
 
+    int signal_fd = open_signal_fd();
+    if (signal_fd < 0)
+        return EXIT_FAILURE;
+    int listener = open_listener(&address);
+    if (listener < 0) {
+        perror("listen socket");
+        close(signal_fd);
+        return EXIT_FAILURE;
+    }
+    pthread_attr_t attributes;
+    if (init_worker_attributes(&attributes) != 0) {
+        close(listener);
+        close(signal_fd);
+        return EXIT_FAILURE;
+    }
+
+    char hostname[HOST_NAME_MAX + 1];
+    const char *name = gethostname(hostname, sizeof(hostname)) == 0 && hostname[0] != '\0'
+                       ? hostname : "nsu-proxy";
+    snprintf(proxy_via, sizeof(proxy_via), "%s:%u", name, port);
+    printf("HTTP proxy listening on %s:%u\n", bind_ip, port);
+    fflush(stdout);
+
+    int exit_status = accept_clients(listener, signal_fd, &attributes);
     close(listener);
     close(signal_fd);
     pthread_attr_destroy(&attributes);
-
-    pthread_mutex_lock(&workers_lock);
-    while (active_threads != 0)
-        pthread_cond_wait(&workers_done, &workers_lock);
-    pthread_mutex_unlock(&workers_lock);
-    return status;
+    if (wait_for_workers() != 0)
+        return EXIT_FAILURE;
+    return exit_status;
 }
